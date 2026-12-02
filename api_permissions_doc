@@ -1,0 +1,875 @@
+# API Access, Permissions & Security Audit
+
+**Scope:** Entire mounted Django/DRF backend (`esg_backend`)  
+**Constraint:** Findings and recommended fixes only. **No security fixes were implemented in this pass.** Remediation requires separate review and approval.
+
+**Classification legend (used on every finding):**
+
+| Label | Meaning |
+|-------|---------|
+| **Confirmed** | Vulnerability verified by code path analysis (and/or existing tests). |
+| **Potential** | Likely issue; needs runtime / product-intent verification before treating as definite. |
+| **Secure** | Access path reviewed; intended controls appear correctly enforced. |
+
+---
+
+## 1. Executive Summary
+
+The backend authenticates with JWT (`BlacklistJWTAuthentication`) and relies on a mix of DRF permission classes, in-view role checks, and ad hoc `profile.org` filtering. There is **no tenant middleware** and **no DRF object-level permissions** (`has_object_permission` is unused). Fine-grained RBAC (`CheckRolePermissions`) is driven by **client-supplied** `?module=` / `?section=` query parameters rather than view-declared requirements.
+
+Across ~690 mounted route patterns, the audit identified multiple **Critical** and **High** broken-access-control issues, including:
+
+1. **Unauthenticated account creation** into arbitrary organizations (`POST /api/v1/events/event-users/`).
+2. **Cross-org B2G user JWT minting** via any valid Emission API key + target email (`POST /api/v1/developer/generate-token/`).
+3. **Service JWT mint → connectors cross-tenant data dump/write** (`GET /api/v1/developer/auth/token/` + `connectors-data/`).
+4. **Privilege escalation** on user management: unconstrained `role` on `add-user-account` POST/PATCH.
+5. **Cross-org user deactivation** on `add-user-account` DELETE (missing org check).
+6. **Public Celery / scope-calculation result disclosure**, **open LLM streams**, **open OCR**, and **consultant full-company dump**.
+
+`add-user-account` **PATCH** itself correctly blocks cross-org updates and does not allow mass assignment of `is_staff` / `is_superuser` / `org`, but role escalation and related DELETE inconsistency remain serious.
+
+**Immediate posture:** Treat Critical/High items as production risk. Do not assume UI hiding equals backend enforcement. Prefer fixing Critical authz bypasses before Medium hygiene issues.
+
+**This document does not change production code.** Section 10 and the remediation backlog are **pending approval**.
+
+---
+
+## 2. Scope of APIs Reviewed
+
+### In scope (mounted)
+
+| Mount prefix | App | Primary files |
+|--------------|-----|---------------|
+| `api/v1/` | `user` | `user/urls.py`, `user/views.py`, `user/services.py`, `user/serializers.py`, `user/authentication.py` |
+| `api/v1/frameworks/` | `frameworks` | `frameworks/urls.py`, `frameworks/views.py` |
+| `api/v1/enterprise/` | `enterprise` | `enterprise/urls.py`, `enterprise/views.py` |
+| `api/v1/cleopatra/` | `cleopatra` | `cleopatra/urls.py`, `cleopatra/views.py` |
+| `api/v1/zero/` | `zero` | `zero/urls.py`, `zero/views.py` |
+| `api/v1/developer/` | `developer` | `developer/urls.py`, `developer/views.py`, `developer/services.py` |
+| `api/v1/events/` | `events` | `events/urls.py`, `events/views.py`, `events/services.py` |
+| `api/v1/subscriptions/` | `subscriptions` | `subscriptions/urls.py`, `subscriptions/views.py` |
+| `api/v1/claudius/` | `claudius` | `claudius/urls.py`, `claudius/views.py` |
+| `admin/`, `static/`, `media/` | root | `esg_backend/urls.py` |
+
+Root config: [`esg_backend/urls.py`](esg_backend/urls.py).
+
+### Out of mount / limited review
+
+| Area | Status |
+|------|--------|
+| `csr` (`api/v1/csr/`) | **Commented out** in root URLs — not reachable |
+| `esg` app | Exists but **not mounted**; views largely commented |
+| Django admin | Noted as staff-gated; not deeply audited |
+| Frontend UI enforcement | Not audited; backend-only |
+
+### Review method
+
+- Enumerate URL → APIView mappings and `permission_classes` / `get_permissions`.
+- Trace request flow for high-risk and user-management endpoints through serializers, services, and side effects.
+- Verify org filtering and role gates **inside** method bodies (not only class-level permissions).
+- Cross-check with existing tests in `user/tests.py` where present.
+- No production data mutation; no exploit execution against live systems.
+
+### Approximate surface
+
+| Flag | Approx. count |
+|------|---------------|
+| `CheckRolePermissions` | ~295 routes |
+| Custom role OR compositions | ~119 |
+| `IsAuthenticated` only | ~106 |
+| `IsAdminUser` | ~98 |
+| `AllowAny` (class / method) | ~57–60 |
+| `HasValidSecret` / supplier token | minority |
+
+---
+
+## 3. Authentication and Authorization Architecture
+
+```mermaid
+flowchart TD
+  JWT[Bearer JWT] --> Auth[BlacklistJWTAuthentication]
+  Auth --> User[request.user + groups0 role]
+  User --> Profile[Profile.org tenant]
+  Profile --> PermGate{permission_classes}
+  PermGate --> RoleOR[Group OR classes]
+  PermGate --> CRP[CheckRolePermissions]
+  PermGate --> AuthOnly[IsAuthenticated only]
+  PermGate --> AllowAny[AllowAny]
+  RoleOR --> ViewBody[View-body org filters]
+  CRP --> ViewBody
+  AuthOnly --> ViewBody
+  AllowAny --> ManualAuth[Manual token API-key or secret]
+```
+
+### 3.1 Authentication
+
+- **Default:** `user.authentication.BlacklistJWTAuthentication` ([`esg_backend/settings.py`](esg_backend/settings.py) ~233–235).
+- Rejects tokens whose refresh/access JTI is blacklisted (role change / logout) — [`user/authentication.py`](user/authentication.py).
+- Access token lifetime: 3 days; refresh: 14 days ([`SIMPLE_JWT`](esg_backend/settings.py)).
+- Alternate auth paths: Emission `API-Key` header, event `?secret=`, supplier `Authorization: Supplier <token>`, service JWT for connectors.
+
+### 3.2 Default permissions
+
+```218:222:esg_backend/settings.py
+REST_FRAMEWORK = {
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+        "rest_framework.permissions.AllowAny",
+    ],
+```
+
+DRF **ANDs** all default permission classes. `AllowAny` always returns True, so undeclared views effectively require **IsAuthenticated**.  
+**Classification:** **Potential** misconfiguration (confusing / fragile). Views that set `permission_classes = [AllowAny]` still open the endpoint.
+
+### 3.3 Roles
+
+Roles are Django `auth.Group` names (no custom User model). Primary product roles:
+
+- `SUPER_ADMIN`, `ADMIN`, `DEPARTMENT_HEAD`, `CONTRIBUTOR`, `ESG_CONSULTANT`, `AUDITOR`
+- Legacy / portfolio names still exist in permission classes and `ROLE_CHOICES` (`OrgAdmin`, `EnterpriseAdmin`, etc.)
+
+Org membership: `Profile.org` → `Company`.  
+ESG consultants switch org via `PATCH /api/v1/esg-consultant/<id>/` when `ESGConsultantCompany` links them.
+
+Fine-grained RBAC models: `RolePermissions`, `UserSectionPermission` ([`user/models.py`](user/models.py)).
+
+### 3.4 Custom permission classes ([`user/services.py`](user/services.py))
+
+| Class | Behavior |
+|-------|----------|
+| `SUPER_ADMIN`, `ADMIN`, `ESG_CONSULTANT`, `DEPARTMENT_HEAD`, `CONTRIBUTOR`, `AUDITOR`, … | Group-name checks (`AUDITOR` also GET-only) |
+| `CheckRolePermissions` | Module entitlement + section method flags from DB; **section/module from query params** |
+| `IsZeroServiceUser` / `IsEventServiceUser` | Module entitlement |
+| `isSupplierIntelligenceUser` | Supplier session token |
+| `HasValidSecret` (`events`) | Passwordless event portal |
+
+### 3.5 Org isolation pattern
+
+Almost always imperative in views:
+
+```python
+org = request.user.profile.org
+Model.objects.filter(org=org)
+```
+
+**No** auth/org middleware ([`user/middleware.py`](user/middleware.py) is headers/CSP/HSTS only).  
+**No** `has_object_permission` on API views.
+
+### 3.6 Architecture risks (summary)
+
+| Risk | Classification |
+|------|----------------|
+| Client-chosen `section`/`module` for ~295 `CheckRolePermissions` views | **Confirmed** design flaw |
+| Large `IsAuthenticated`-only surface (esp. `zero/`) | **Potential** privilege-gap (often org-filtered, weak role gates) |
+| Explicit `AllowAny` overrides defaults | **Confirmed** on many endpoints (mix of intentional public vs unsafe) |
+
+---
+
+## 4. API-wise Permission Audit
+
+### 4.1 `user` — `api/v1/` (~73 routes)
+
+| Pattern | View | Permissions | Notes |
+|---------|------|-------------|-------|
+| `password-login/`, `login/`, `otp-login/`, OTP request, OAuth | Login family | `AllowAny` | Expected public |
+| `add-user-account/`, `<id>/` | `AddNewUserAccount` | **`IsAuthenticated` only** | CUD gated in-view via `cud_permissions`; see §5 |
+| `user-bulk-upload/` | `AddNewUserBulkAPIView` | `ADMIN \| SUPER_ADMIN \| ESG_CONSULTANT` | Stricter than add-user-account class-level |
+| `user-account-purge/<id>/` | `UserAccountPurgeAPIView` | `IsAdminUser` | Staff-only destructive |
+| `esg-consultant/`, `<id>/` | `ConsultantAPIView` | `ESG_CONSULTANT` | GET dumps **all** companies; PATCH org-switch gated |
+| `role-permission/` | `RolePermissionAPIView` | `CheckRolePermissions` | Org forced on POST; see F-016 |
+| `user-section-permission/` | `UserSectionPermissionAPIView` | `SUPER_ADMIN \| ADMIN` | POST does not force org — F-010 |
+| `import-user-configuration/` | `ImportUserConfigurationAPIView` | `CheckRolePermissions` | Same-org validated in service — **Secure** for org bind |
+| `public-celery-task-status/<task_id>/` | `PublicCeleryTaskStatusAPIView` | `AllowAny` + rate-limit exempt | F-007 |
+| `test-email/` | `TestEmailAPIView` | `AllowAny` | Open email trigger |
+| `*-migrations/` | Migration views | `IsAdminUser` | HTTP-exposed migrations |
+| `register-company/` | `RegisterCompanyAPIView` | `IsAdminUser \| ESG_CONSULTANT` | Onboarding |
+
+**High-risk callouts:** `add-user-account`, `esg-consultant` GET, `public-celery-task-status`, `user-section-permission` POST, `role-permission` + CRP spoofing.
+
+### 4.2 `cleopatra` — `api/v1/cleopatra/` (~149 routes)
+
+Dominant pattern: `CheckRolePermissions` (~94). Admin bulk/reconcile: `IsAdminUser`.  
+Notable: `test-alerts/` → `TestAlertsAPIView` **`AllowAny`** (open alert creation).  
+A few endpoints are `IsAuthenticated` only (`all-monthly-emissions`, `aggregated-emissions`, etc.) — rely on view-body org filters.
+
+### 4.3 `enterprise` — `api/v1/enterprise/` (~186 routes)
+
+Mostly `CheckRolePermissions`. Large **AllowAny** cluster for materiality/CSA/external-collaborator portals (invitation `token`/`secret` in query — token-in-URL risk).
+
+| Endpoint | Issue |
+|----------|-------|
+| `policies/` | `AllowAny` but uses `request.user.profile.org` — role bypass for any authenticated user (F-014) |
+| `external-collaborator-reject/<id>/` | Same pattern |
+| `breathe-esg-test/` | Truly open test stub |
+
+### 4.4 `zero` — `api/v1/zero/` (~123 routes)
+
+~44+ views are **`IsAuthenticated` only** (no role/section). Many correctly filter by `request.user.profile.org`; several do not:
+
+| Endpoint | Org filter | Risk |
+|----------|------------|------|
+| Process / metric / file CRUD (many) | Yes | Weak role gate only |
+| `my-process-metric-sub-categories/` GET | **No** | Cross-tenant IDOR (F-012) |
+| `bulk-upload-emission-factors/` GET | N/A (global `.all()`) | Any auth user dumps EFs (F-013) |
+| `zero-method-column-options/` POST | No | Any auth user queues bulk upload |
+| `employee-commute-response/` | Secret-based | `AllowAny` (intentional portal) |
+
+### 4.5 `developer` — `api/v1/developer/` (~41 routes)
+
+Highest concentration of Critical open/weak APIs:
+
+| Path | View | Perm | Risk |
+|------|------|------|------|
+| `auth/token/` | `TokenAuthenticationAPIView` | `AllowAny` | Mint service JWT if `CONNECTORS_ID` known (F-003) |
+| `connectors-data/` | `ConnectorsServiceAPIView` | Django `View` + csrf_exempt | Cross-org dump/write with service token (F-003) |
+| `ocr/` | `TESTOCR` | `AllowAny` | Unauth S3 + Celery (F-005) |
+| `generate-token/` | `GenerateTokenFromAPIKeyView` | `AllowAny` | Cross-org JWT if key+B2G email (F-004) |
+| `check-scope-calculation-status/<task_id>/` | … | `AllowAny` | Task status disclosure |
+| `get-scope-calculation-results/<task_id>/` | … | `AllowAny` | Result disclosure (F-016-alt) |
+| Fuel/scope/value-chain/zensar APIs | various | `AllowAny` + API-Key | Key-gated; stolen key = abuse |
+
+### 4.6 `events` — `api/v1/events/` (~25 routes)
+
+| Path | View | Perm | Notes |
+|------|------|------|-------|
+| `event-users/` | `EventUsersAPIView` | **`AllowAny`** | POST creates users into body `org` — **Critical** (F-006) |
+| `punch-event/`, action-owner portals | … | `HasValidSecret` | Secret-gated |
+| tasks/initiatives/… | … | `CheckRolePermissions` / roles | Standard |
+
+### 4.7 `frameworks` — `api/v1/frameworks/` (~24 routes)
+
+Mostly `IsAuthenticated` + `IsAdminUser` for Excel uploads. Lower relative risk if staff accounts are tightly controlled.
+
+### 4.8 `subscriptions` — `api/v1/subscriptions/` (~7 routes)
+
+Mix of `IsAuthenticated`, `CheckRolePermissions`, and admin notification test endpoints. Relatively small surface.
+
+### 4.9 `claudius` — `api/v1/claudius/` (~23 routes)
+
+| Path | Perm | Notes |
+|------|------|-------|
+| `stream/`, `stream/openai/` | **`AllowAny`** | Unauth LLM cost/DoS (F-011) |
+| `health/` | `AllowAny` | Expected |
+| aichat / indexing / search | `IsAuthenticated` | Often org- or user-scoped |
+| `zero-emission-factors-indexing/` | commented admin perms | Falls back to default ≈ IsAuthenticated |
+
+### 4.10 Cross-API permission consistency
+
+| Observation | Classification |
+|-------------|----------------|
+| `add-user-account` class-level is only `IsAuthenticated`, while `user-bulk-upload` uses role OR at class level | **Confirmed** inconsistency |
+| PATCH blocks cross-org; DELETE does not | **Confirmed** |
+| Authenticated Celery status is role-gated; public sibling undoes that | **Confirmed** |
+| UI may hide admin actions; many `zero/` writes allow any logged-in user | **Potential** (frontend hide ≠ backend deny) |
+| `PoliciesAPIView` uses `AllowAny` while peer enterprise APIs use `CheckRolePermissions` | **Confirmed** inconsistency |
+| Nested resources sometimes skip parent org checks (zero sub-categories GET) | **Confirmed** |
+
+---
+
+## 5. Detailed `add-user-account` PATCH Review
+
+### 5.1 Routing
+
+| Method | URL | View |
+|--------|-----|------|
+| GET, POST | `/api/v1/add-user-account/` | `AddNewUserAccount` |
+| PATCH, DELETE | `/api/v1/add-user-account/<int:id>/` | `AddNewUserAccount` |
+
+Defined in [`user/urls.py`](user/urls.py) ~146–153 → [`AddNewUserAccount`](user/views.py) ~1550–2068.
+
+### 5.2 Authentication and permission checks
+
+```1550:1555:user/views.py
+class AddNewUserAccount(APIView):
+    # permission_classes = [IsAuthenticated, (ADMIN | SUPER_ADMIN | ESG_CONSULTANT | AUDITOR)]
+    permission_classes = [IsAuthenticated]
+    # get permission is for all roles but post is only for admin and super admin and ESG consultant for viewing the names of users in other tables
+    cud_permissions = ["ADMIN", "ESG_CONSULTANT", "SUPER_ADMIN"]
+```
+
+| Layer | Behavior |
+|-------|----------|
+| DRF | Any authenticated user passes |
+| POST/PATCH/DELETE | In-method: `groups.all()[0].name in cud_permissions` |
+| DELETE extra | Must be `SUPER_ADMIN` |
+| Failure status | **400** with `{"error": "Unauthorized Access"}` (not 403) |
+| Role selection | Uses **first** group only — fragile if multi-group |
+
+### 5.3 Serializers
+
+**Create:** `AddNewUserAccountSerializer` ([`user/serializers.py`](user/serializers.py) ~153–163)  
+**Update:** `UpdateUserAccountSerializer` (~173–181)
+
+Both extend `SafeSerializer` (injection rejection). Explicit fields only — **no** `is_staff` / `is_superuser` / `org` on update.
+
+Writable PATCH fields: `id`, `first_name`, `last_name`, `email`, `role`, `department`, `status`, `module_codes`.
+
+`role` is unconstrained `CharField`. Role validation is **commented out** on create serializer.
+
+### 5.4 PATCH request flow
+
+1. Role gate (`cud_permissions`).
+2. Load `User` by URL `id`; reject if `user.profile.org != request.user.profile.org`.
+3. Force `data["id"] = id`; validate with `UpdateUserAccountSerializer`.
+4. Re-check org after serializer.
+5. Update email (unique check), names, `is_active` from `status` (block self-status change).
+6. Remap `profile.modules` from subscribed `module_codes` for **caller’s** org.
+7. Update department → `AssignmentService.handle_change_user_info`.
+8. If role changed: clear groups, add `Group.objects.get(name=role)`, blacklist outstanding tokens, notify/email.
+9. Audit log via `data_audit_log.delay`.
+
+**Org is never taken from the PATCH body** for association changes — **Secure** against org-swap via payload.
+
+### 5.5 Method matrix
+
+| Method | Auth | Role gate | Org isolation | Notes | Verdict highlights |
+|--------|------|-----------|---------------|-------|--------------------|
+| GET | JWT | None (any auth) | Filters `profile__org=org` | Intentional list for tables; password field returned empty | **Secure** for org isolation |
+| POST | JWT | cud_permissions | Forces `org` from caller profile | Unconstrained `role`; creates Group by name | **Confirmed** privilege escalation |
+| PATCH | JWT | cud_permissions | Double org check | Unconstrained `role`; no staff flags | Escalation **Confirmed**; org/staff **Secure** |
+| DELETE | JWT | cud + SUPER_ADMIN | **Missing** | Deactivates any user id | **Confirmed** cross-org IDOR |
+
+### 5.6 Findings specific to this API
+
+#### F-001 — DELETE missing organization check  
+**Classification:** Confirmed · **Severity:** High  
+
+```2036:2057:user/views.py
+    def delete(self, request, id=None):
+        ...
+            user = User.objects.get(id=id)
+            user.is_active = False
+            user.save()
+```
+
+Any `SUPER_ADMIN` in org A can deactivate users in org B by numeric id.
+
+#### F-002 — Privilege escalation via unconstrained `role` (POST/PATCH)  
+**Classification:** Confirmed · **Severity:** Critical  
+
+```173:181:user/serializers.py
+class UpdateUserAccountSerializer(serializers.SafeSerializer):
+    ...
+    role = serializers.CharField(max_length=50)
+```
+
+```1875:1882:user/views.py
+                if (
+                    serializer.data["role"]
+                    and user.groups.all()[0].name != serializer.data["role"]
+                ):
+                    group = Group.objects.get(name=serializer.data["role"])
+                    ...
+                    user.groups.clear()
+                    user.groups.add(group)
+```
+
+An `ADMIN` or `ESG_CONSULTANT` can promote a user (or create one) as `SUPER_ADMIN` (or any existing Group). No check that assignee role ≤ caller role.
+
+#### F-002b — Class-level permission / status code design  
+**Classification:** Potential · **Severity:** Low–Medium  
+
+Only `IsAuthenticated` at DRF layer; unauthorized CUD returns 400. First-group assumption may mis-authorize multi-group users.
+
+#### F-002c — PATCH mass assignment of sensitive User flags  
+**Classification:** Secure  
+
+`is_staff`, `is_superuser`, and `org` are not in the update serializer; updates are explicit field sets.
+
+#### F-002d — Cross-org PATCH  
+**Classification:** Secure  
+
+Org checks present; covered by `TestUserAccountApi.test_admin_cannot_update_a_user_from_another_organisation` in [`user/tests.py`](user/tests.py).
+
+#### F-002e — GET listing  
+**Classification:** Secure (intentional)  
+
+Org-scoped; empty password string; available to all authenticated roles by design comment.
+
+### 5.7 Related API consistency
+
+| API | Comparison |
+|-----|------------|
+| `AddNewUserBulkAPIView` | Class-level role OR — stricter than `AddNewUserAccount` |
+| `UserAccountPurgeAPIView` | `IsAdminUser` — different privilege model |
+| `ImportUserConfigurationAPIView` | Same-org enforced in service — **Secure** |
+| `UserSectionPermissionAPIView` | Can plant foreign-org overrides (F-010) — worse than add-user PATCH org handling |
+| `ConsultantAPIView` | Org switch gated; GET over-exposes companies |
+
+### 5.8 Sample payloads
+
+**Legitimate PATCH (admin, same org):**
+
+```http
+PATCH /api/v1/add-user-account/42/ HTTP/1.1
+Authorization: Bearer <admin_jwt>
+Content-Type: application/json
+
+{
+  "first_name": "Updated",
+  "last_name": "User",
+  "email": "user@example.com",
+  "role": "CONTRIBUTOR",
+  "department": "Finance",
+  "status": true,
+  "module_codes": "ESG"
+}
+```
+
+**Privilege escalation (Confirmed):**
+
+```http
+PATCH /api/v1/add-user-account/42/ HTTP/1.1
+Authorization: Bearer <admin_or_consultant_jwt>
+Content-Type: application/json
+
+{
+  "first_name": "Updated",
+  "last_name": "User",
+  "email": "user@example.com",
+  "role": "SUPER_ADMIN",
+  "department": "Finance",
+  "status": true,
+  "module_codes": "ESG"
+}
+```
+
+**Cross-org DELETE (Confirmed):**
+
+```http
+DELETE /api/v1/add-user-account/<other_org_user_id>/ HTTP/1.1
+Authorization: Bearer <super_admin_org_a_jwt>
+```
+
+**Rejected (Secure) — foreign org PATCH:** returns 400 `"You are not authorized to update this user"`.
+
+**Rejected (Secure) — contributor PATCH:** returns 400 `"Unauthorized Access"`.
+
+---
+
+## 6. Identified Security Loopholes
+
+Mapped primarily to **OWASP A01 Broken Access Control**, plus related themes.
+
+### Critical
+
+| ID | Title | Type |
+|----|-------|------|
+| F-002 | Role privilege escalation on add-user-account POST/PATCH | Privilege escalation |
+| F-003 | Service token mint + connectors cross-tenant dump/write | Auth bypass / BOLA |
+| F-004 | GenerateTokenFromAPIKey without key↔org bind | Account takeover (B2G) |
+| F-006 | Unauthenticated event-user creation into arbitrary org | Auth bypass / mass assignment of org |
+
+### High
+
+| ID | Title | Type |
+|----|-------|------|
+| F-001 | add-user-account DELETE cross-org deactivate | IDOR / BOLA |
+| F-005 | TESTOCR AllowAny (S3 + Celery) | Unrestricted resource abuse |
+| F-007 | PublicCeleryTaskStatus result disclosure | Sensitive data exposure |
+| F-008 | Consultant GET lists all companies | Cross-org data leakage |
+| F-009 | CheckRolePermissions client section/module spoofing | Broken access control (systemic) |
+| F-010 | UserSectionPermission POST cross-org plant | Missing object-level authz |
+| F-011 | Claudius stream AllowAny | Cost abuse / DoS |
+| F-016-alt | Scope calculation results by task_id AllowAny | Sensitive data exposure |
+| F-017 | Public `/media/` serve | Sensitive file exposure |
+
+### Medium
+
+| ID | Title | Type |
+|----|-------|------|
+| F-012 | Zero process metric sub-categories GET without org | IDOR |
+| F-013 | Zero bulk EF GET `.all()` for any auth user | Over-permissive read |
+| F-014 | Policies / collaborator-reject AllowAny + request.user | Permission inconsistency / role bypass |
+| F-015 | RolePermissionAPIView + `__all__` / CRP combo | In-org permission escalation |
+| F-018 | Large zero IsAuthenticated-only write surface | Privilege gap vs intended roles |
+| F-019 | TestEmail / test-alerts / breathe-esg-test open | Abuse / noise |
+
+### Low / hygiene
+
+| ID | Title | Type |
+|----|-------|------|
+| F-020 | DEFAULT_PERMISSION_CLASSES includes AllowAny | Misconfiguration |
+| F-002b | 400 vs 403; first-group role resolution | Inconsistent authz UX |
+
+### Secure implementations noted
+
+| Area | Notes |
+|------|-------|
+| add-user-account PATCH org isolation | Double-checked; tested |
+| PATCH cannot set org/staff/superuser | Explicit serializer fields |
+| Consultant PATCH org switch | Gated by `ESGConsultantCompany` |
+| ImportUserConfiguration | Source/target same-org enforced |
+| CheckRolePermissions omit module/section | Fail closed |
+| Many zero process endpoints | Org filtered on mutating paths |
+
+---
+
+## 7. Severity Classification
+
+### Critical
+
+1. **F-004** — B2G JWT mint with unbound API key (`developer/views.py` `GenerateTokenFromAPIKeyView` ~2396–2454).  
+2. **F-006** — Unauth `EventUsersAPIView` POST creates platform users (`events/views.py` ~63–74; `events/services.py` ~71–117).  
+3. **F-003** — `TokenAuthenticationAPIView` + connectors `.objects.all()` (`developer/views.py` ~735+; `developer/services.py` ~448–550).  
+4. **F-002** — Unconstrained role assignment on user create/update (`user/serializers.py` ~153–181; `user/views.py` ~1627–1628, ~1875–1882).
+
+### High
+
+5. **F-001** — DELETE without org check (`user/views.py` ~2036–2057).  
+6. **F-007** — `PublicCeleryTaskStatusAPIView` (`user/views.py` ~3695–3714).  
+7. **F-016-alt** — `GetScopeCalculationResultsAPIView` / status (`developer/views.py` ~2340–2390).  
+8. **F-008** — `ConsultantAPIView.get` `Company.objects.all()` (`user/views.py` ~2440–2458).  
+9. **F-009** — `CheckRolePermissions` query-param driven (`user/services.py` ~1787–1836).  
+10. **F-010** — `UserSectionPermissionAPIView.post` (`user/views.py` ~3162–3169).  
+11. **F-005** — `TESTOCR` AllowAny (`developer/views.py` ~115–147).  
+12. **F-011** — `ChunkStreaming` / `StreamOpenAI` AllowAny (`claudius/views.py` ~85–102).  
+13. **F-017** — Unauthenticated media serve (`esg_backend/urls.py` ~46–50).
+
+### Medium
+
+14. **F-012** — Sub-category GET IDOR (`zero/views.py` ~5062–5080).  
+15. **F-013** — EF dump GET (`zero/views.py` ~2957–2974).  
+16. **F-014** — Policies AllowAny (`enterprise/views.py` ~11032+).  
+17. **F-015** — Role permission create/update with CRP spoof (`user/views.py` ~3043–3082).  
+18. **F-018 / F-019** — Broad IsAuthenticated-only / open test endpoints.
+
+### Low
+
+19. **F-020** — Dual default permission classes (`settings.py` ~218–222).  
+20. **F-002b** — Unauthorized as 400; `groups.all()[0]` fragility.
+
+---
+
+## 8. Exact File Paths, Classes, Methods & Code References
+
+| ID | Path | Class / symbol | Lines (approx.) |
+|----|------|----------------|-----------------|
+| F-001 | `user/views.py` | `AddNewUserAccount.delete` | 2036–2068 |
+| F-002 | `user/serializers.py` | `AddNewUserAccountSerializer`, `UpdateUserAccountSerializer` | 153–181 |
+| F-002 | `user/views.py` | `AddNewUserAccount.post` / `.patch` | 1557–1990 |
+| F-003 | `developer/views.py` | `TokenAuthenticationAPIView` | 735–755 |
+| F-003 | `developer/services.py` | `AuthService.create_service_token` | 448–471 |
+| F-003 | `developer/views.py` | `ConnectorsServiceAPIView` | 764–803 |
+| F-003 | `developer/services.py` | connectors `get_data` `.all()` | 528–550 |
+| F-004 | `developer/views.py` | `GenerateTokenFromAPIKeyView.post` | 2396–2454 |
+| F-005 | `developer/views.py` | `TESTOCR` | 115–147 |
+| F-006 | `events/views.py` | `EventUsersAPIView` | 63–74 |
+| F-006 | `events/services.py` | `__create_platform_user`, `create_event_user` | 71–123 |
+| F-007 | `user/views.py` | `PublicCeleryTaskStatusAPIView` | 3695–3714 |
+| F-008 | `user/views.py` | `ConsultantAPIView.get` | 2440–2458 |
+| F-009 | `user/services.py` | `CheckRolePermissions.has_permission` | 1787–1836 |
+| F-010 | `user/views.py` | `UserSectionPermissionAPIView.post` | 3162–3169 |
+| F-010 | `user/serializers.py` | `UserSectionPermissionSerializer` | 270–273 |
+| F-011 | `claudius/views.py` | `ChunkStreaming`, `StreamOpenAI` | 85–102 |
+| F-012 | `zero/views.py` | `MyProcessMetricSubCategoriesAPIView.get` | 5062–5080 |
+| F-013 | `zero/views.py` | `ZeroBulkUploadEmissionFactorsAPIView.get` | 2932–2974 |
+| F-014 | `enterprise/views.py` | `PoliciesAPIView` | 11032–11070 |
+| F-015 | `user/views.py` | `RolePermissionAPIView` | 3010–3097 |
+| F-016-alt | `developer/views.py` | `GetScopeCalculationResultsAPIView` | 2368–2390 |
+| F-017 | `esg_backend/urls.py` | media `serve` | 46–50 |
+| F-020 | `esg_backend/settings.py` | `DEFAULT_PERMISSION_CLASSES` | 218–222 |
+| Secure | `user/views.py` | `AddNewUserAccount.patch` org checks | 1798–1817 |
+| Secure | `user/services.py` | `ImportUserConfigurationService` | ~1930–1940 |
+| Secure | `user/views.py` | `ConsultantAPIView.patch` | 2466–2478 |
+
+---
+
+## 9. Reproduction Steps / Sample Payloads (Confirmed)
+
+> Non-destructive verification only. Do not run against production without authorization.
+
+### F-004 — Cross-org B2G token
+
+```http
+POST /api/v1/developer/generate-token/ HTTP/1.1
+API-Key: <any_active_emission_api_key_org_A>
+Content-Type: application/json
+
+{"super_admin_email": "<b2g_owner@org_B>"}
+```
+
+**Expected insecure behavior:** access + refresh JWTs for org B’s owner if `partner_code == "B2G"`. Docstring claims key belongs to org; code never compares `key_obj.org` to `company`.
+
+### F-006 — Unauth event user into victim org
+
+```http
+POST /api/v1/events/event-users/ HTTP/1.1
+Content-Type: application/json
+
+{
+  "email": "attacker-controlled@example.com",
+  "first_name": "A",
+  "last_name": "B",
+  "org": <victim_company_id>,
+  "event_role": "EVENT_OWNER",
+  "business_unit": <bu_id_in_that_org>,
+  "event_category": "<category>"
+}
+```
+
+Creates Django user + CONTRIBUTOR profile in that org when role path calls `__create_platform_user`.
+
+### F-003 — Service token → connectors
+
+```http
+GET /api/v1/developer/auth/token/?service_id=<CONNECTORS_ID>
+GET /api/v1/developer/connectors-data/
+Authorization: Bearer <minted_token>
+```
+
+### F-002 — Promote to SUPER_ADMIN
+
+See §5.8 PATCH with `"role": "SUPER_ADMIN"` as ADMIN/ESG_CONSULTANT.
+
+### F-001 — Cross-org deactivate
+
+```http
+DELETE /api/v1/add-user-account/<foreign_user_id>/
+Authorization: Bearer <super_admin_jwt>
+```
+
+### F-007 / F-016-alt — Task result leak
+
+```http
+GET /api/v1/public-celery-task-status/<task_uuid>/
+GET /api/v1/developer/get-scope-calculation-results/<task_uuid>/
+```
+
+Task IDs often returned by OCR, policies, connectors, emissions APIs.
+
+### F-008 — All companies dump
+
+```http
+GET /api/v1/esg-consultant/
+Authorization: Bearer <esg_consultant_jwt>
+```
+
+### F-009 — Section spoof
+
+User with POST on a permissive section:
+
+```http
+POST /api/v1/role-permission/?module=<entitled_module>&section=<permissive_section_id>
+Authorization: Bearer <user_jwt>
+Content-Type: application/json
+
+{"role": "CONTRIBUTOR", "section": <id>, "GET": true, "POST": true, "PATCH": true, "PUT": true, "DELETE": true}
+```
+
+(Org forced to caller’s org on POST; still escalates in-org capability when combined with CRP.)
+
+### F-010 — Plant foreign user section permission
+
+```http
+POST /api/v1/user-section-permission/
+Authorization: Bearer <admin_jwt>
+Content-Type: application/json
+
+[{
+  "user": <foreign_user_id>,
+  "org": <foreign_org_id>,
+  "section": <section_id>,
+  "GET": true,
+  "POST": true,
+  "PATCH": true,
+  "PUT": true,
+  "DELETE": true
+}]
+```
+
+### F-012 — Zero sub-category IDOR
+
+```http
+GET /api/v1/zero/my-process-metric-sub-categories/?process_metric=<other_org_metric_id>
+Authorization: Bearer <any_user_jwt>
+```
+
+### F-011 — Open Gemini stream
+
+```http
+POST /api/v1/claudius/stream/
+Content-Type: application/json
+
+{"prompt": "hello"}
+```
+
+### F-005 — Open OCR
+
+```http
+POST /api/v1/developer/ocr/
+Content-Type: multipart/form-data
+
+pdf_file=<file>&bcode=<metric_bcode>
+```
+
+---
+
+## 10. Recommended Fixes (Pending Approval)
+
+**Status: NOT IMPLEMENTED.** Review and approve before any code change. Prefer minimal, targeted patches; do not weaken existing checks.
+
+### Prioritized remediation backlog
+
+| Priority | ID | Fix summary |
+|----------|-----|-------------|
+| P0 | F-004 | Require `key_obj.org_id == company.id` (or company.user.profile.org) before minting tokens; rate-limit; audit log |
+| P0 | F-006 | Remove `AllowAny`; require authenticated admin/event roles; force `org=request.user.profile.org`; never trust body `org` |
+| P0 | F-003 | Stop public minting of service tokens; require shared secret / mTLS / IP allowlist; scope connector queries by org |
+| P0 | F-002 | Restrict `role` with `ChoiceField` / allowlist; enforce assignee role ≤ caller; block ADMIN→SUPER_ADMIN unless caller is SUPER_ADMIN |
+| P1 | F-001 | Add `user.profile.org == request.user.profile.org` on DELETE (mirror PATCH) |
+| P1 | F-007 / F-016-alt | Require auth + ownership/org binding for task result APIs; remove rate-limit exempt or add strict throttle |
+| P1 | F-008 | Filter companies to `ESGConsultantCompany` for the user; avoid `fields = "__all__"` exposure |
+| P1 | F-010 | Force `org` and validate `user.profile.org` on USP POST (mirror PATCH/DELETE) |
+| P1 | F-005 / F-011 / F-019 | Authenticate or remove open OCR/stream/test endpoints from production |
+| P2 | F-009 | Bind required `section`/`module` on each view (class attributes); ignore or validate client params against view declaration |
+| P2 | F-012 / F-013 / F-018 | Add org filters / role gates on zero endpoints |
+| P2 | F-014 / F-015 | Align Policies with `CheckRolePermissions`; restrict RolePermission serializer fields; prevent org mutation on PATCH |
+| P2 | F-017 | Stop serving `MEDIA_ROOT` publicly; use signed URLs / auth wrapper |
+| P3 | F-020 / F-002b | Remove `AllowAny` from defaults; use 403; harden multi-group role resolution; align add-user-account class perms with bulk upload |
+
+### Proposed fix details (selected)
+
+**F-002 (add-user-account role):**
+
+- Restore/expand validation: allowed roles e.g. `ADMIN`, `CONTRIBUTOR`, `DEPARTMENT_HEAD`, `AUDITOR`, `ESG_CONSULTANT` (product-defined).
+- Rule: only `SUPER_ADMIN` may assign `SUPER_ADMIN`.
+- Prefer `ChoiceField` over free `CharField`.
+- Optionally restore class-level `permission_classes = [IsAuthenticated, (ADMIN | SUPER_ADMIN | ESG_CONSULTANT)]` for CUD via `get_permissions`.
+
+**F-001 (DELETE):**
+
+```python
+user = User.objects.get(id=id)
+if user.profile.org != request.user.profile.org:
+    return Response({"error": "You are not authorized to update this user"}, status=400)
+```
+
+**F-004:**
+
+```python
+if key_obj.org_id != company.id:  # or compare to company owner's profile.org
+    return Response({"msg": "API key does not belong to this organization"}, status=403)
+```
+
+**F-006:**
+
+- `permission_classes = [IsAuthenticated, …roles…]`
+- `data["org"] = request.user.profile.org.id` (overwrite)
+
+**F-009 (systemic):**
+
+- Add `required_section` / `required_module` on views; `CheckRolePermissions` reads from `view` first.
+- Large change — schedule carefully; do not silently broaden access.
+
+**F-007:**
+
+- Delete public endpoint or require the same auth as `CeleryTaskStatusAPIView` plus task↔user/org metadata.
+
+---
+
+## 11. Suggested Regression Test Cases
+
+Map onto existing patterns in [`user/tests.py`](user/tests.py) (`UserApiTestCase`, `TestUserAccountApi`). Prefer extending that module; avoid new frameworks.
+
+### add-user-account
+
+| Test | Assert |
+|------|--------|
+| Unauthenticated GET/POST/PATCH/DELETE | 401 |
+| CONTRIBUTOR POST/PATCH/DELETE | 400/403 Unauthorized |
+| ADMIN PATCH same-org user | 200; fields updated |
+| ADMIN PATCH other-org user | 400; no change (exists) |
+| ADMIN PATCH `role=SUPER_ADMIN` | **403/400; role unchanged** (new — currently would pass insecurely) |
+| ESG_CONSULTANT POST `role=SUPER_ADMIN` | denied |
+| ADMIN cannot set `is_staff`/`is_superuser`/`org` via extra body keys | ignored / rejected |
+| SUPER_ADMIN DELETE same-org user | 200; inactive |
+| SUPER_ADMIN DELETE **other-org** user | **400/403; remains active** (new) |
+| SUPER_ADMIN cannot DELETE self | 400 (exists) |
+| ADMIN DELETE | 400 not authorized (exists) |
+| Role change blacklists tokens | exists |
+| Blank `module_codes` rejected | exists |
+
+### Broader (new modules or `developer`/`events`/`zero` tests)
+
+| Test | Assert |
+|------|--------|
+| `generate-token` with orgA key + orgB B2G email | 403 |
+| `event-users` POST unauthenticated | 401 |
+| `event-users` POST with foreign `org` as authenticated user | forced to caller org / 403 |
+| `auth/token` without server-side secret | 401/403 |
+| `public-celery-task-status` | 401 or empty/forbidden |
+| Consultant GET | only assigned companies |
+| USP POST foreign org/user | 403 |
+| Zero sub-categories GET other org id | 404/empty |
+| Claudius stream unauthenticated | 401 |
+| OCR unauthenticated | 401 |
+
+**Do not add failing CI tests until corresponding fixes are approved and landed** (or mark expected-failure explicitly during fix PRs).
+
+### Existing coverage worth keeping green
+
+`TestUserAccountApi` in `user/tests.py` (~1522–1858): org isolation on PATCH, contributor denied create, anonymous refused, self-status lock, role change token revoke, etc.
+
+---
+
+## 12. Areas Requiring Further Manual Verification
+
+1. **Product intent for role hierarchy** — Confirm which roles ADMIN vs ESG_CONSULTANT may assign.  
+2. **Whether any production client depends on** public Celery status, open OCR, or open Claudius streams.  
+3. **CONNECTORS_ID exposure** — Is it in frontend, docs, or partner integrations?  
+4. **Emission API key distribution** — Who holds keys; rotation process (amplifies F-004).  
+5. **Invitation token entropy** for enterprise materiality/CSA/collaborator AllowAny portals (token-in-URL).  
+6. **Full line-by-line IDOR pass** on remaining ~100 `IsAuthenticated`-only zero/developer MCP endpoints (sample-based here).  
+7. **Cleopatra metric APIs** under CRP — confirm sensitive writes cannot be reached via section spoof (F-009).  
+8. **Multi-group users** — Does production ever attach multiple Groups?  
+9. **Media contents** — Are profile pics / evidence files under `MEDIA_ROOT` sensitive?  
+10. **Unmounted `csr`** — Re-audit before remounting.  
+11. **Race conditions** on role change vs concurrent requests with old JWT (blacklist helps; timing windows remain).  
+12. **Rate limit enforcement** — `RATE_LIMIT_ENFORCE` default false in settings; confirm production value.
+
+---
+
+## Appendix A — AllowAny inventory (condensed)
+
+Truly open / weakly gated (non-exhaustive; see §4 for context):
+
+- `user`: health, login family, reset password, OTP, OAuth, **public-celery-task-status**, test-email, access-request, supplier OTP  
+- `developer`: **ocr**, **auth/token**, **generate-token**, scope calc status/results, fuel/value-chain/zensar (API-Key), onboard-company (API-Key)  
+- `events`: **event-users**  
+- `claudius`: health, **stream**, **stream/openai**  
+- `cleopatra`: **test-alerts**  
+- `enterprise`: materiality/CSA/collaborator portals (secret/token), **policies**, collaborator-reject, breathe-esg-test  
+- `zero`: employee-commute-response (secret)
+
+Redundant `AllowAny` AND role (still role-gated): e.g. `GenerateEmissionAPIKey`, `APIUsageView`.
+
+---
+
+## Appendix B — add-user-account side effects (PATCH)
+
+| Trigger | Side effect |
+|---------|-------------|
+| Email change | Unique email check; updates `user.email` (username not always synced — note for product) |
+| Status change | Sets `user.is_active`; blocked for self |
+| module_codes | Rewrites `profile.modules` from active `ModuleSubscriptions` of **caller org** |
+| department change | `AssignmentService.handle_change_user_info` |
+| role change | Clear/add Group; blacklist all `OutstandingToken`; notification + email |
+| Always on success | `data_audit_log.delay` |
+
+No Django signals specifically required for the core update path beyond Celery tasks listed above.
+
+---
+
+## Appendix C — Statement of work completed
+
+- Reviewed mounted API surface across 9 apps + root media/static.  
+- Deep-traced `add-user-account` GET/POST/PATCH/DELETE including serializers and side effects.  
+- Verified Critical/High findings with file/line evidence.  
+- Documented recommended fixes and regression tests.  
+
+**No permission classes, views, serializers, or business logic were modified in this audit pass.**
+
+---
+
+*End of audit document. Proceed to remediation only after explicit approval of Section 10 items.*
